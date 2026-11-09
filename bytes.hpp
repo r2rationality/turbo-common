@@ -154,7 +154,7 @@ namespace turbo {
         using base_type::base_type;
 
         template<typename C=byte_array<SZ>>
-        static C from_hex(const std::string_view hex)
+        static constexpr C from_hex(const std::string_view hex)
         {
             C data;
             init_from_hex(data, hex);
@@ -259,9 +259,9 @@ namespace turbo {
         }
     }
 
-    inline uint8_t uint_from_hex(uint8_t k)
+    static constexpr uint8_t uint_from_hex(uint8_t k)
     {
-        static uint8_t map[256] {
+        static constexpr std::array<uint8_t, 256> map{
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -284,7 +284,7 @@ namespace turbo {
         throw error{"unexpected character in a hex number: {}!", k};
     }
 
-    inline void init_from_hex_no_prefix(std::span<uint8_t> out, const std::string_view hex)
+    static constexpr void init_from_hex_no_prefix(std::span<uint8_t> out, const std::string_view hex)
     {
         if (hex.size() != out.size() * 2) [[unlikely]]
             throw error{"hex string must have {} characters but got {}: {}!", out.size() * 2, hex.size(), hex};
@@ -292,7 +292,7 @@ namespace turbo {
             out[i] = static_cast<uint8_t>(uint_from_hex(hex[i * 2]) << 4U) | uint_from_hex(hex[i * 2 + 1]);
     }
 
-    inline void init_from_hex(std::span<uint8_t> out, std::string_view hex)
+    static constexpr void init_from_hex(std::span<uint8_t> out, std::string_view hex)
     {
         if (hex.starts_with("0x"))
             hex = hex.substr(2);
