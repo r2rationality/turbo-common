@@ -107,6 +107,10 @@ suite turbo_common_serializable_suite = [] {
             expect(!serializable_c<uint32_t>);
             expect(single_line_serializable_c<scalar_wrapper_t>);
             expect(not_serializable_c<plain_t>);
+            expect(sequence_like_c<std::vector<uint32_t>>);
+            expect(sequence_like_c<std::vector<bool>>);
+            expect(!sequence_like_c<std::vector<uint8_t>>);
+            expect(pair_c<std::pair<uint32_t, uint32_t>>);
         };
         "formatter::scalar"_test = [] {
             std::string out{};
@@ -154,6 +158,20 @@ suite turbo_common_serializable_suite = [] {
                 "    y: 4\n"
                 "](size: 2)"
             }, out);
+        };
+        "formatter::optional vector of pairs"_test = [] {
+            using records_t = std::vector<std::pair<uint32_t, std::optional<uint32_t>>>;
+            const std::optional<records_t> records{records_t{{1, std::nullopt}, {1, 2}}};
+            std::string out{};
+            formatter frmtr{std::back_inserter(out)};
+            frmtr.format(records);
+            expect_equal(std::string{
+                "[\n"
+                "    (1, std::nullopt)\n"
+                "    (1, 2)\n"
+                "](size: 2)"
+            }, out);
+            expect_equal(std::string{"[(1, std::nullopt), (1, 2)]"}, fmt::format("{}", records));
         };
         "formatter::map"_test = [] {
             mapped_t m{};

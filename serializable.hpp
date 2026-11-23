@@ -2,10 +2,14 @@
 /* Copyright (c) 2022-2023 Alex Sierkov (alex dot sierkov at gmail dot com)
  * Copyright (c) 2024-2025 R2 Rationality OÜ (info at r2rationality dot com) */
 
+#include <concepts>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
+#include <vector>
 #include "error.hpp"
 
 namespace turbo::codec {
@@ -141,6 +145,19 @@ namespace turbo::codec {
             { T::max_size } -> std::convertible_to<size_t>;
         };
 
+    template<typename T>
+    concept vector_c = !serializable_c<T> && requires {
+        requires std::same_as<T, std::vector<typename T::value_type, typename T::allocator_type>>;
+    };
+
+    template<typename T>
+    concept pair_c = !serializable_c<T> && requires {
+        requires std::same_as<T, std::pair<typename T::first_type, typename T::second_type>>;
+    };
+
+    template<typename T>
+    concept sequence_like_c = bounded_range_c<T> || (vector_c<T> && !byte_sequence_like_c<T>);
+
     // Map-like: has key_type/mapped_type and a static config() with key_name/val_name.
     template<typename T>
     concept map_like_c = !serializable_c<T>
@@ -183,7 +200,8 @@ namespace turbo::codec {
         || varlen_uint_c<T>
         || optional_like_c<T>
         || fixed_array_like_c<T>
-        || bounded_range_c<T>
+        || sequence_like_c<T>
+        || pair_c<T>
         || map_like_c<T>
         || byte_array_like_c<T>
         || byte_sequence_like_c<T>;
@@ -224,7 +242,14 @@ namespace turbo::codec {
                     _it = fmt::format_to(_it, "std::nullopt");
                     _ends_with_newline = false;
                 }
-            } else if constexpr (fixed_array_like_c<T> || bounded_range_c<T>) {
+            } else if constexpr (pair_c<T>) {
+                _it = fmt::format_to(_it, "(");
+                format(val.first);
+                _it = fmt::format_to(_it, ", ");
+                format(val.second);
+                _it = fmt::format_to(_it, ")");
+                _ends_with_newline = false;
+            } else if constexpr (fixed_array_like_c<T> || sequence_like_c<T>) {
                 if constexpr (bounded_range_c<T>)
                     check_bounds(val);
                 _it = fmt::format_to(_it, "[\n");
@@ -333,12 +358,12 @@ namespace turbo::codec {
         template<typename T>
         static constexpr bool _multiline_value = (serializable_c<T> && !single_line_serializable_c<T>)
             || fixed_array_like_c<T>
-            || bounded_range_c<T>
+            || sequence_like_c<T>
             || map_like_c<T>;
 
         template<typename T>
         static constexpr bool _collection_value = fixed_array_like_c<T>
-            || bounded_range_c<T>
+            || sequence_like_c<T>
             || map_like_c<T>;
 
         OUT_IT _it;
