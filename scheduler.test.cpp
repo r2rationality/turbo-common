@@ -153,18 +153,18 @@ suite turbo_common_scheduler_suite = [] {
             };
 
             resource r {};
-            expect(r.use_count() == 1_l);
+            expect_equal(1, r.use_count());
             scheduler s { 2 };
             /*s.on_result("test", [r](const auto &) {
                 expect(r.use_count() == 2_l);
             });*/
             {
                 auto task = [r] { return true; };
-                expect(r.use_count() == 2_l);
+                expect_equal(2, r.use_count());
                 s.submit("test", 100, std::move(task));
                 s.process(false);
             }
-            expect(r.use_count() == 1_l);
+            expect_equal(1, r.use_count());
         };
         "empty task list works"_test = [] {
             {
@@ -216,7 +216,7 @@ suite turbo_common_scheduler_suite = [] {
                 });
             });
             s.process(false);
-            expect(helped_by_waiter.load(std::memory_order_relaxed) > 0_u);
+            expect(helped_by_waiter.load(std::memory_order_relaxed) > 0);
         };
         "wait_all drains task captures before reusing a group"_test = [] {
             scheduler s { 4 };

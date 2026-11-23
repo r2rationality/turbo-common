@@ -223,7 +223,7 @@ suite turbo_common_pool_allocator_suite = [] {
             auto *ptr = alloc.allocate(3);
             expect(reinterpret_cast<uintptr_t>(ptr) % alignof(item) == 0);
             std::construct_at(ptr + 2, item { 42 });
-            expect(ptr[2].value == 42_ul);
+            expect_equal(42, ptr[2].value);
             std::destroy_at(ptr + 2);
             copy.deallocate(ptr, 3);
             expect(throws<std::bad_array_new_length>([&] {
@@ -267,12 +267,12 @@ suite turbo_common_pool_allocator_suite = [] {
                     expect(&*result.begin() == node);
                     expect(result.get_allocator() == source.get_allocator());
                 }
-                expect(*result.at(1) == 42_i);
+                expect_equal(42, *result.at(1));
                 expect(upstream.bytes > 0);
                 result.clear();
                 expect(value.expired());
             }
-            expect(upstream.bytes == 0_ul);
+            expect_equal(0, upstream.bytes);
         };
     };
 };

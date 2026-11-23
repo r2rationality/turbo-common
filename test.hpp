@@ -14,7 +14,12 @@
 #include "logger.hpp"
 
 namespace turbo {
-    using namespace boost::ut;
+    using boost::ut::expect;
+    using boost::ut::fatal;
+    using boost::ut::nothrow;
+    using boost::ut::suite;
+    using boost::ut::throws;
+    using boost::ut::literals::operator""_test;
 
     namespace detail {
         template<typename X, typename Y>
@@ -48,7 +53,7 @@ namespace turbo {
     };
 
     template<typename T>
-    void expect_close(const T &exp, const T &act, T eps=1e-4, const reflection::source_location &loc=reflection::source_location::current())
+    void expect_close(const T &exp, const T &act, T eps=1e-4, const boost::ut::reflection::source_location &loc=boost::ut::reflection::source_location::current())
     {
         if (exp) {
             const auto e = std::fabs(act - exp) / std::fabs(exp);

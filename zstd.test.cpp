@@ -13,7 +13,7 @@ suite turbo_common_zstd_suite = [] {
 
         "compress"_test = [&] {
             zstd::compress(compressed, orig);
-            expect(compressed.size() > 8_u);
+            expect(compressed.size() > 8) << compressed.size();
         };
         "decompress"_test = [&] {
             uint8_vector out {};
@@ -28,10 +28,10 @@ suite turbo_common_zstd_suite = [] {
         "compress/decompress empty"_test = [] {
             static std::string_view empty { "" };
             auto compressed = zstd::compress(empty);
-            expect(compressed.size() > 8_u);
-            expect(zstd::decompressed_size(compressed) == 0_ull);
+            expect(compressed.size() > 8) << compressed.size();
+            expect_equal(zstd::decompressed_size(compressed), 0);
             auto decompressed = zstd::decompress(compressed);
-            expect(decompressed.size() == 0_ull);
+            expect_equal(decompressed.size(), 0);
         };
         "file compress/decompress"_test = [] {
             uint8_vector raw {};
