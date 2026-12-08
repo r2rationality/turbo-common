@@ -160,13 +160,19 @@ namespace turbo::codec {
 
     // Map-like: has key_type/mapped_type and a static config() with key_name/val_name.
     template<typename T>
-    concept map_like_c = !serializable_c<T>
-        && requires {
-            typename T::key_type;
-            typename T::mapped_type;
-            { T::config().key_name } -> std::convertible_to<std::string_view>;
-            { T::config().val_name } -> std::convertible_to<std::string_view>;
-        };
+    concept map_like_c = !serializable_c<T> && requires {
+        typename T::key_type;
+        typename T::mapped_type;
+        { T::config().key_name } -> std::convertible_to<std::string_view>;
+        { T::config().val_name } -> std::convertible_to<std::string_view>;
+    };
+
+    // Map-like: has key_type/mapped_type and a static config() with key_name/val_name.
+    template<typename T>
+    concept map_raw_c = !serializable_c<T> && !map_like_c<T> && requires {
+        typename T::key_type;
+        typename T::mapped_type;
+    };
 
     template<bounded_range_c T>
     void check_bounds(const size_t sz)

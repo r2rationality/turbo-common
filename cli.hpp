@@ -8,6 +8,7 @@
 #include <string>
 #include "logger.hpp"
 #include "numeric-cast.hpp"
+#include "text.hpp"
 
 namespace turbo::cli {
     using arguments = std::vector<std::string>;
@@ -206,27 +207,5 @@ namespace turbo::cli {
         proc_t proc;
     };
 
-
     extern int run(int argc, const char **argv, const std::optional<global_options_t> &global_opts={});
-
-    template<typename T>
-    T from_str(const char *str)
-    {
-        char *end;
-        errno = 0;
-        const auto val = strtoll(str, &end, 10);
-        if (errno || end == str || *end != '\0') [[unlikely]]
-            throw error_sys(fmt::format("failed to parse {} from '{}'", typeid(T).name(), str));
-        return numeric_cast<T>(val);
-    }
-
-    template<typename T>
-    T from_str(const std::string_view str)
-    {
-        T value;
-        const auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), value);
-        if (ec != std::errc() || ptr != str.data() + str.size()) [[unlikely]]
-            throw error{"failed to parse {} from '{}'", str, typeid(T).name()};
-        return value;
-    }
 }

@@ -52,6 +52,29 @@ namespace turbo {
         }
     };
 
+    struct test_config {
+        static auto &runner()
+        {
+            static boost::ut::runner<boost::ut::reporter<test_printer>> instance;
+            return instance;
+        }
+
+        decltype(auto) on(auto &&event) const
+        {
+            return runner().on(std::forward<decltype(event)>(event));
+        }
+
+        void operator=(const boost::ut::options &options)
+        {
+            runner() = options;
+        }
+
+        bool run(boost::ut::run_cfg config = {}) const
+        {
+            return runner().run(config);
+        }
+    };
+
     template<typename T>
     void expect_close(const T &exp, const T &act, T eps=1e-4, const boost::ut::reflection::source_location &loc=boost::ut::reflection::source_location::current())
     {
@@ -82,4 +105,4 @@ namespace turbo {
 }
 
 template <class... Ts>
-inline auto boost::ut::cfg<boost::ut::override, Ts...> = boost::ut::runner<boost::ut::reporter<turbo::test_printer>> {};
+inline turbo::test_config boost::ut::cfg<boost::ut::override, Ts...>;
