@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <future>
+#include <latch>
 #include <thread>
 #include <turbo/common/test.hpp>
 #include "scheduler.hpp"
@@ -181,16 +182,17 @@ suite turbo_common_scheduler_suite = [] {
             }
         };
         "wait_for_count"_test = [] {
-            scheduler s {};
+            scheduler s { 4 };
+            std::latch started { 2 };
             std::array<size_t, 2> completed {};
             s.submit("test", 100, [&] {
                 s.wait_all("wait", [&](const auto &, const auto &submit_f) {
                     submit_f({ 200, "wait", [&] {
-                        std::this_thread::sleep_for(std::chrono::milliseconds { 500 });
+                        started.arrive_and_wait();
                         completed[0] = 1;
                     }});
                     submit_f({ 300, "wait", [&] {
-                        std::this_thread::sleep_for(std::chrono::milliseconds { 200 });
+                        started.arrive_and_wait();
                         completed[1] = 1;
                     }});
                 });
@@ -333,30 +335,31 @@ suite turbo_common_scheduler_suite = [] {
             };
         };*/
         "cancel"_test = [] {
-            scheduler s {};
+            static constexpr size_t workers = 4;
+            static constexpr size_t queued = 1000;
+            scheduler s { workers };
+            std::latch ready { workers + 1 };
             std::atomic_size_t num_cancelled = 0;
             std::atomic_size_t num_completed = 0;
-            for (size_t i = 0; i < 1000; ++i) {
-                // slow higher-priority tasks
-                s.submit("task1", 100, [&] {
-                    std::this_thread::sleep_for(std::chrono::seconds { 1 });
-                    const auto num_c = s.cancel(
-                    [](const auto &name, const auto &param) {
-                        return name == "task1" && param && std::any_cast<bool>(*param) == true;
+            for (size_t i = 0; i < workers; ++i) {
+                s.submit("task1", 200, [&] {
+                    ready.arrive_and_wait();
+                    const auto count = s.cancel([](const auto &name, const auto &param) {
+                        return name == "task1" && param && std::any_cast<bool>(*param);
                     });
-                    num_cancelled.fetch_add(num_c, std::memory_order_relaxed);
-                    num_completed.fetch_add(1, std::memory_order_relaxed);
+                    num_cancelled.fetch_add(count, std::memory_order_relaxed);
                 }, true);
-                // fast lower-priority tasks
+            }
+            for (size_t i = 0; i < queued; ++i) {
+                s.submit("task1", 100, [] {}, true);
                 s.submit("task1", 10, [&] {
-                    std::this_thread::sleep_for(std::chrono::milliseconds { 10 });
                     num_completed.fetch_add(1, std::memory_order_relaxed);
                 }, false);
             }
+            ready.arrive_and_wait();
             s.process();
-            const auto num_cancelled_tasks = num_cancelled.load();
-            expect(num_cancelled_tasks >= 900 && num_cancelled_tasks < 1000) << num_cancelled_tasks;
-            expect(num_completed.load() > 1000);
+            expect_equal(num_cancelled.load(), queued);
+            expect_equal(num_completed.load(), queued);
         };
     };
 };;
