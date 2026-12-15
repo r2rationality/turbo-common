@@ -3,6 +3,8 @@
  * Copyright (c) 2024-2025 R2 Rationality OÜ (info at r2rationality dot com) */
 
 #include <cmath>
+#include <filesystem>
+#include <random>
 #include <source_location>
 #include <type_traits>
 #include <utility>
@@ -20,6 +22,16 @@ namespace turbo {
     using boost::ut::suite;
     using boost::ut::throws;
     using boost::ut::literals::operator""_test;
+
+    inline file::tmp_directory test_directory(const std::string_view prefix)
+    {
+        std::random_device random;
+        for (;;) {
+            const auto name = fmt::format("{}-{:08x}", prefix, random());
+            if (std::filesystem::create_directory(std::filesystem::temp_directory_path() / name))
+                return file::tmp_directory { name };
+        }
+    }
 
     namespace detail {
         template<typename X, typename Y>
