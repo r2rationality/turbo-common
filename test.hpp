@@ -80,10 +80,10 @@ namespace turbo {
     {
         if (exp) {
             const auto e = std::fabs(act - exp) / std::fabs(exp);
-            expect(e <= eps, loc) << fmt::format("relative error {} exceeds eps {} for exp={} act={}", e, eps, exp, act);
+            expect(e <= eps, loc) << [&] { return fmt::format("relative error {} exceeds eps {} for exp={} act={}", e, eps, exp, act); };
         } else {
             const auto d = std::fabs(act - exp);
-            expect(d <= eps, loc) << fmt::format("absolute error {} exceeds eps {} for exp={} act={}", d, eps, exp, act);
+            expect(d <= eps, loc) << [&] { return fmt::format("absolute error {} exceeds eps {} for exp={} act={}", d, eps, exp, act); };
         }
     }
 
@@ -91,7 +91,7 @@ namespace turbo {
     bool expect_equal(const X &x, const Y &y, const std::source_location &loc=std::source_location::current())
     {
         const auto res = detail::expect_equal_values(x, y);
-        expect(res, loc) << fmt::format("{} != {}", x, y);
+        expect(res, loc) << [&] { return fmt::format("{} != {}", x, y); };
         return res;
     }
 
@@ -99,7 +99,7 @@ namespace turbo {
     bool expect_equal(const X &x, const Y &y, const std::string_view name, const std::source_location &loc=std::source_location::current())
     {
         const auto res = detail::expect_equal_values(x, y);
-        expect(res, loc) << fmt::format("{}: {} != {}", name, x, y);
+        expect(res, loc) << [&] { return fmt::format("{}: {} != {}", name, x, y); };
         return res;
     }
 }
