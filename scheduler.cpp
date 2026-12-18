@@ -6,7 +6,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
-#include <list>
+#include <exception>
+#include <map>
 #include <memory>
 #include <queue>
 #include <source_location>
@@ -22,6 +23,7 @@
 #include "mutex.hpp"
 #include "progress.hpp"
 #include "scheduler.hpp"
+#include "scope-exit.hpp"
 #include "timer.hpp"
 
 namespace fmt {
@@ -39,6 +41,27 @@ namespace fmt {
 
 namespace turbo {
     struct scheduler::impl {
+    private:
+        struct task_stat {
+            size_t submitted = 0;
+            size_t queued = 0;
+            size_t completed = 0;
+            double cpu_time = 0.0;
+        };
+        using task_stats_map = std::unordered_map<std::string, task_stat>;
+
+        struct wait_all_state {
+            // Only progress readers access todo outside _tasks_mutex.
+            std::atomic_size_t todo = 0;
+            size_t errors = 0;
+            task_stat *group = nullptr;
+            std::optional<size_t> worker;
+            bool sleeping = false;
+
+            size_t remaining() const { return todo.load(std::memory_order_relaxed); }
+            bool done() const { return !remaining() && !group->queued; }
+        };
+    public:
         explicit impl(const size_t user_num_workers):
             _num_workers{user_num_workers}
         {
@@ -62,7 +85,10 @@ namespace turbo {
 
         ~impl()
         {
-            _destroy = true;
+            {
+                mutex::scoped_lock lock { _tasks_mutex };
+                _destroy = true;
+            }
             _tasks_cv.notify_all();
             for (auto &w: _workers)
                 w.join();
@@ -99,36 +125,27 @@ namespace turbo {
 
         size_t cancel(const cancel_predicate_t &pred)
         {
-            size_t num_cancelled = 0;
-            mutex::scoped_lock tasks_lock { _tasks_mutex };
-            task_queue new_tasks {};
-            while (!_tasks.empty()) {
-                auto task = _tasks.top();
-                _tasks.pop();
-                if (pred(task.task_group, task.param)) {
-                    --_task_stats[task.task_group].queued;
-                    ++num_cancelled;
-                } else {
-                    new_tasks.emplace(std::move(task));
-                }
-            }
-            _tasks = std::move(new_tasks);
+            mutex::unique_lock tasks_lock { _tasks_mutex };
+            const auto num_cancelled = _tasks.erase_if([&](const queued_task &task) {
+                if (!pred(task.task_group, task.param))
+                    return false;
+                task.finish(true);
+                return true;
+            });
+            _unlock_and_notify_waiter(tasks_lock);
             _finish_tasks(num_cancelled);
-            if (num_cancelled)
-                _tasks_done_cv.notify_all();
-            // No worker-queue notification: cancel does not add new tasks.
             return num_cancelled;
         }
 
-        void post(scheduled_task task)
+        void post(scheduled_task task, const std::shared_ptr<wait_all_state> &wait={})
         {
             mutex::unique_lock tasks_lock { _tasks_mutex };
-            auto [ it, created ] = _task_stats.emplace(task.task_group, task_stat { 1, 1 });
-            if (!created) {
-                ++it->second.submitted;
-                ++it->second.queued;
-            }
-            _tasks.emplace(std::move(task));
+            auto &stats = _task_stats[task.task_group];
+            _tasks.push({ std::move(task), &stats, wait });
+            ++stats.submitted;
+            ++stats.queued;
+            if (wait)
+                wait->todo.store(wait->remaining() + 1, std::memory_order_relaxed);
             {
                 mutex::scoped_lock process_lock { _process_mutex };
                 _num_outstanding.fetch_add(1, std::memory_order_relaxed);
@@ -195,159 +212,135 @@ namespace turbo {
 
         void process_once(const bool report_status=true)
         {
-            // to ensure that result observers are always called from one thread
-            // process once will process results only if there is no _process running
-            _process_once(report_status, false, !_process_running);
+            _process_once(report_status, _num_workers == 1 && !_process_running && _num_outstanding.load(std::memory_order_relaxed));
         }
 
         void wait_all_done(const std::string &task_group, const wait_all_submit_func_t &submit_func)
         {
             if (_num_workers < 4) [[unlikely]]
                 throw error{"wait_all_done relies on a high worker count but got {} worker threads!", _num_workers};
-            bool exp_false = false;
-            if (!_wait_all_done_running.compare_exchange_strong(exp_false, true)) [[unlikely]]
+            const auto start = std::chrono::steady_clock::now();
+            auto next_report = start + default_update_interval;
+            auto next_warn = start + std::chrono::seconds{10};
+            const auto state = std::make_shared<wait_all_state>();
+            const todo_count_t todo { state, &state->todo };
+            state->worker = _get_worker_id();
+            mutex::unique_lock lock { _tasks_mutex };
+            if (_wait_all) [[unlikely]]
                 throw error("concurrent wait_all_done calls are not allowed!");
-            auto state = std::make_shared<wait_all_state>();
+            state->group = &_task_stats[task_group];
+            if (state->group->queued) [[unlikely]]
+                throw error{"wait_all task group '{}' is already in use!", task_group};
+            _wait_all = state.get();
+            const auto reset = make_scope_exit([&] {
+                if (!lock.owns_lock())
+                    lock.lock();
+                _wait_all = nullptr;
+            });
+            lock.unlock();
+            std::exception_ptr deferred_error;
             try {
-                static constexpr std::chrono::milliseconds report_period{10000};
-                const auto wait_start = std::chrono::steady_clock::now();
-                auto next_warn = wait_start + report_period;
-                // The observer remains registered until process() finishes. Retain
-                // the state it updates rather than referring to this stack frame.
-                on_error(task_group, [state](const auto &) {
-                    // A failed task does not decrement todo, so this counter is also
-                    // part of the wait barrier. Publish the task's preceding writes.
-                    state->errors.fetch_add(1, std::memory_order_acq_rel);
-                    state->report_progress();
-                }, true);
-                scheduler::todo_count_t todo { state, &state->todo };
-                submit_func(todo, [&](auto task) {
-                    state->todo.fetch_add(1, std::memory_order_relaxed);
-                    task.task = [prev_action=task.task, state] {
-                        prev_action();
-                        // wait_all is a synchronization barrier for task writes.
-                        state->todo.fetch_sub(1, std::memory_order_acq_rel);
-                        state->report_progress();
-                    };
-                    post(std::move(task));
-                });
-                const auto process_results = !_process_running.load();
-                const auto worker_id = _get_worker_id();
-                auto next_report = wait_start + default_update_interval;
-                for (;;) {
-                    auto num_todo = state->todo.load(std::memory_order_relaxed) - state->errors.load(std::memory_order_relaxed);
-                    if (num_todo == 0) {
-                        // Pair with both successful and failed task completion. Keep
-                        // relaxed polling above; acquire only on the return path.
-                        static_cast<void>(state->todo.load(std::memory_order_acquire));
-                        static_cast<void>(state->errors.load(std::memory_order_acquire));
-                        break;
-                    }
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= next_warn) {
-                        next_warn = now + report_period;
-                        logger::warn(
-                            "wait_all_done takes longer than expected task: {} todo: {} errors: {} process_results: {} waiting for: {} secs",
-                            task_group, num_todo, state->errors.load(), process_results,
-                            std::chrono::duration_cast<std::chrono::seconds>(now - wait_start).count());
-                    }
-                    if (now >= next_report) {
-                        next_report = now + default_update_interval;
-                        _report_status();
-                    }
-                    // A worker waiting at a barrier can safely help only that
-                    // barrier. Executing unrelated work here can introduce a
-                    // recursive wait_all or priority inversion.
-                    if (worker_id && _worker_try_execute_group(*worker_id, task_group))
-                        continue;
-
-                    // All remaining barrier tasks are already running, or are
-                    // temporarily behind other work. Sleep until one completes
-                    // instead of occupying the caller's CPU with atomic polling.
-                    const auto observed_progress = state->progress.load(std::memory_order_acquire);
-                    mutex::unique_lock progress_lock { state->progress_mutex };
-                    state->waiting.store(true, std::memory_order_release);
-                    if (state->progress.load(std::memory_order_acquire) == observed_progress
-                            && state->todo.load(std::memory_order_relaxed)
-                                != state->errors.load(std::memory_order_relaxed)) {
-                        state->progress_cv.wait_until(progress_lock, std::min(next_warn, next_report), [&] {
-                            return state->progress.load(std::memory_order_acquire) != observed_progress
-                                || state->todo.load(std::memory_order_relaxed)
-                                    == state->errors.load(std::memory_order_relaxed);
-                        });
-                    }
-                    state->waiting.store(false, std::memory_order_release);
-                }
-                // todo/errors can report completion before _worker_execute updates
-                // _task_stats[group].queued. on_error() rejects registration while
-                // queued != 0, so wait for that counter before allowing another
-                // wait_all on this group. This is not a full worker-cleanup barrier.
-                {
-                    mutex::unique_lock tasks_lock { _tasks_mutex };
-                    _tasks_done_cv.wait(tasks_lock, [&] {
-                        const auto it = _task_stats.find(task_group);
-                        return it == _task_stats.end() || it->second.queued == 0;
-                    });
-                }
-                _wait_all_done_running = false;
-            } catch (const std::exception &ex) {
-                logger::warn("wait_all_done failed with std::exception: {}", ex.what());
-                _wait_all_done_running = false;
-                throw;
+                submit_func(todo, [&](auto task) { post(std::move(task), state); });
             } catch (...) {
-                logger::warn("wait_all_done failed with an unknown exception");
-                _wait_all_done_running = false;
-                throw;
+                // Submitted work can still hold references to the caller's stack.
+                deferred_error = std::current_exception();
             }
-            if (state->errors.load(std::memory_order_acquire) > 0) [[unlikely]]
+            lock.lock();
+            while (!state->done()) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto deadline = std::min(next_report, next_warn);
+                if (now >= deadline) [[unlikely]] {
+                    const auto remaining = state->remaining(), errors = state->errors;
+                    lock.unlock();
+                    try {
+                        if (now >= next_warn) {
+                            next_warn = now + std::chrono::seconds{10};
+                            logger::warn("wait_all_done takes longer than expected task: {} todo: {} errors: {} waiting for: {} secs",
+                                task_group, remaining, errors, std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
+                        }
+                        if (now >= next_report) {
+                            next_report = now + default_update_interval;
+                            _report_status();
+                        }
+                    } catch (...) {
+                        if (!deferred_error)
+                            deferred_error = std::current_exception();
+                    }
+                } else if (_can_help()) {
+                    _worker_execute(*state->worker, lock);
+                } else {
+                    state->sleeping = true;
+                    _tasks_done_cv.wait_until(lock, deadline);
+                    state->sleeping = false;
+                    continue;
+                }
+                lock.lock();
+            }
+            if (deferred_error) [[unlikely]]
+                std::rethrow_exception(deferred_error);
+            if (state->errors) [[unlikely]]
                 throw scheduler_error{"wait_all_done {} - there were failed tasks; cannot continue", task_group};
         }
     private:
-        struct completion_action {
-            std::function<void()> action {};
-            size_t todo = 0;
-            size_t done = 0;
-        };
-        using task_queue = std::priority_queue<scheduled_task>;
+        struct queued_task: scheduled_task {
+            task_stat *stats;
+            std::shared_ptr<wait_all_state> wait;
 
-        struct task_stat {
-            size_t submitted = 0;
-            size_t queued = 0;
-            size_t completed = 0;
-            double cpu_time = 0.0;
-        };
-        using task_stats_map = std::unordered_map<std::string, task_stat>;
-
-        struct wait_all_state {
-            std::atomic_size_t todo = 0;
-            std::atomic_size_t errors = 0;
-            std::atomic_size_t progress = 0;
-            std::atomic_bool waiting = false;
-            mutex::unique_lock::mutex_type progress_mutex {};
-            std::condition_variable progress_cv {};
-
-            void report_progress()
+            void finish(bool failed) const
             {
-                progress.fetch_add(1, std::memory_order_release);
-                if (waiting.load(std::memory_order_acquire)) {
-                    mutex::scoped_lock progress_lock { progress_mutex };
-                    progress_cv.notify_one();
+                --stats->queued;
+                if (wait) {
+                    wait->errors += failed;
+                    wait->todo.store(wait->remaining() - 1, std::memory_order_relaxed);
                 }
             }
         };
 
+        struct task_queue: std::priority_queue<queued_task> {
+            queued_task take()
+            {
+                std::pop_heap(c.begin(), c.end(), comp);
+                auto task = std::move(c.back());
+                c.pop_back();
+                return task;
+            }
+
+            size_t erase_if(const auto &pred)
+            {
+                const auto removed = std::erase_if(c, pred);
+                if (removed)
+                    std::make_heap(c.begin(), c.end(), comp);
+                return removed;
+            }
+        };
+
+        bool _can_help() const
+        {
+            return _wait_all->worker && !_tasks.empty() && _tasks.top().wait.get() == _wait_all;
+        }
+
+        void _unlock_and_notify_waiter(mutex::unique_lock &lock)
+        {
+            const bool wake = _wait_all && _wait_all->sleeping && (_wait_all->done() || _can_help());
+            if (wake)
+                _wait_all->sleeping = false;
+            lock.unlock();
+            if (wake)
+                _tasks_done_cv.notify_one();
+        }
+
         mutable mutex::unique_lock::mutex_type _tasks_mutex alignas(mutex::alignment) {};
-        std::condition_variable_any _tasks_cv alignas(mutex::alignment) {};
-        std::condition_variable_any _tasks_done_cv {};
+        std::condition_variable _tasks_cv alignas(mutex::alignment) {};
+        std::condition_variable _tasks_done_cv {};
+        wait_all_state *_wait_all = nullptr;
         task_queue _tasks {};
         static constexpr std::string_view wait_task_name { "__WAIT_FOR_TASKS__" };
         task_stats_map _task_stats {};
-        // Rehashing preserves this reference; the entry must never be erased.
-        // Workers are joined before the map is destroyed.
+        // Queued tasks and waiters rely on stable entries across rehashes. Never erase them.
         task_stat &_wait_stat = _task_stats.try_emplace(std::string { wait_task_name }).first->second;
 
         mutable mutex::unique_lock::mutex_type _process_mutex alignas(mutex::alignment) {};
-        std::condition_variable_any _process_cv alignas(mutex::alignment) {};
+        std::condition_variable _process_cv alignas(mutex::alignment) {};
         std::atomic_size_t _num_outstanding = 0;
 
         using observer_map = std::unordered_map<std::string, error_observer_t>;
@@ -358,11 +351,9 @@ namespace turbo {
         boost::container::flat_map<boost::thread::id, size_t> _worker_ids {};
         std::vector<std::optional<std::string>> _worker_tasks {};
         const size_t _num_workers;
-        std::atomic_size_t _num_active = 0;
-        std::atomic_bool _destroy { false };
+        bool _destroy = false;
         std::atomic_bool _success { true };
         std::atomic_bool _process_running { false };
-        std::atomic_bool _wait_all_done_running { false };
         std::atomic<std::chrono::time_point<std::chrono::system_clock>> _report_next_time { std::chrono::system_clock::now() + default_update_interval };
 
         std::optional<size_t> _get_worker_id() const
@@ -411,73 +402,50 @@ namespace turbo {
 
         void _worker_execute(const size_t worker_idx, mutex::unique_lock &lock)
         {
-            auto &worker_task = _worker_tasks[worker_idx];
-            const auto prev_task = worker_task;
-            if (!prev_task)
-                ++_num_active;
-            // need to create copies since the task will be destroyed before reporting its result.
-            std::optional<scheduled_task_error> task_err {};
-            std::string task_group {};
             const auto start_time = std::chrono::system_clock::now();
-            // ensure that the task instance is destroyed before its results are reported
-            {
-                auto task = _tasks.top();
-                _tasks.pop();
-                task_group = task.task_group;
-                if (prev_task)
-                    worker_task = fmt::format("{}/{}", *prev_task, task.task_group);
-                else
-                    worker_task = task.task_group;
-                lock.unlock();
-                try {
-                    task.task();
-                } catch (const std::exception &ex) {
-                    _success = false;
-                    logger::warn("worker-{} task {} std::exception: {}", worker_idx, task.task_group, ex.what());
+            auto task = _tasks.take();
+            auto &worker_task = _worker_tasks[worker_idx];
+            auto prev_task = std::move(worker_task);
+            worker_task = prev_task ? fmt::format("{}/{}", *prev_task, task.task_group) : task.task_group;
+            _unlock_and_notify_waiter(lock);
+
+            bool failed = false;
+            std::optional<scheduled_task_error> task_err;
+            try {
+                task.task();
+            } catch (const std::exception &ex) {
+                failed = true;
+                logger::warn("worker-{} task {} std::exception: {}", worker_idx, task.task_group, ex.what());
+                if (!task.wait)
                     task_err.emplace(std::source_location::current(), std::move(task), "task: '{}' error: '{}' of type: '{}'!", task.task_group, ex.what(), typeid(ex).name());
-                } catch (...) {
-                    _success = false;
-                    logger::warn("worker-{} task {} unknown exception", worker_idx, task.task_group);
+            } catch (...) {
+                failed = true;
+                logger::warn("worker-{} task {} unknown exception", worker_idx, task.task_group);
+                if (!task.wait)
                     task_err.emplace(std::source_location::current(), std::move(task), "task: '{}' unknown exception", task.task_group);
-                }
             }
+            if (failed) [[unlikely]]
+                _success = false;
+            // Release captures before publishing completion to the barrier.
+            task.task = {};
+            task.param.reset();
             const auto cpu_time = std::chrono::duration<double> { std::chrono::system_clock::now() - start_time }.count();
-            bool group_done = false;
-            {
-                mutex::scoped_lock tasks_lock { _tasks_mutex };
-                if (auto it = _task_stats.find(task_group); it != _task_stats.end()) [[unlikely]] {
-                    group_done = --it->second.queued == 0;
-                    ++it->second.completed;
-                    it->second.cpu_time += cpu_time;
-                } else {
-                    logger::error("internal error: unknown task: {}", task_group);
-                }
-            }
-            if (group_done)
-                _tasks_done_cv.notify_all();
+            lock.lock();
+            task.finish(failed);
+            ++task.stats->completed;
+            task.stats->cpu_time += cpu_time;
+            worker_task = std::move(prev_task);
+            _unlock_and_notify_waiter(lock);
+
             if (task_err) [[unlikely]] {
                 std::scoped_lock o_lk { _observers_mutex };
-                if (auto it = _observers.find(task_group); it != _observers.end()) {
+                if (auto it = _observers.find(task_err->task().task_group); it != _observers.end()) {
                     logger::run_log_errors([&] {
                         it->second(*task_err);
                     });
                 }
             }
-            lock.lock();
-            worker_task = prev_task;
-            lock.unlock();
-            if (!prev_task)
-                --_num_active;
             _finish_tasks();
-        }
-
-        bool _worker_try_execute_group(const size_t worker_idx, const std::string &task_group)
-        {
-            mutex::unique_lock lock { _tasks_mutex };
-            if (_destroy || _tasks.empty() || _tasks.top().task_group != task_group)
-                return false;
-            _worker_execute(worker_idx, lock);
-            return true;
         }
 
         bool _worker_try_execute(size_t worker_idx, const std::optional<std::chrono::milliseconds> wait_interval_ms)
@@ -502,7 +470,7 @@ namespace turbo {
             }
         }
 
-        void _process_once(const bool report_status, const bool process_tasks=false, const bool /*process_results*/=false)
+        void _process_once(const bool report_status, const bool process_tasks)
         {
             // In the single-worker mode, the tasks are executed in the loop
             if (process_tasks) {
@@ -519,7 +487,7 @@ namespace turbo {
         {
             if (_num_workers == 1) {
                 while (_num_outstanding.load(std::memory_order_acquire) != 0)
-                    _process_once(report_status, true, true);
+                    _process_once(report_status, true);
             } else {
                 mutex::unique_lock process_lock { _process_mutex };
                 while (_num_outstanding.load(std::memory_order_acquire) != 0) {
@@ -565,9 +533,9 @@ namespace turbo {
         return _impl->cancel(pred);
     }
 
-    void scheduler::submit(std::string name, int64_t priority, const task_func_t &task, std::optional<std::any> param)
+    void scheduler::submit(std::string name, int64_t priority, task_func_t task, std::optional<std::any> param)
     {
-        _impl->post({ priority, std::move(name),task, std::move(param) });
+        _impl->post({ priority, std::move(name), std::move(task), std::move(param) });
     }
 
     void scheduler::on_error(const std::string &task_group, const error_observer_t &obs, const bool replace)

@@ -73,12 +73,13 @@ namespace turbo {
         explicit scheduler(size_t user_num_workers=default_worker_count());
         ~scheduler();
         [[nodiscard]] size_t num_workers() const;
+        // Removing a queued wait_all task fails its barrier after the remaining tasks drain.
         size_t cancel(const cancel_predicate_t &pred);
-        void submit(std::string name, int64_t priority, const task_func_t &task, std::optional<std::any> param=std::nullopt);
+        void submit(std::string name, int64_t priority, task_func_t task, std::optional<std::any> param=std::nullopt);
         void on_error(const std::string &task_group, const error_observer_t &observer, bool replace=false);
         [[nodiscard]] bool process_ok(bool report_status=true, const std::source_location &loc=std::source_location::current());
         void process(bool report_status=true, const std::source_location &loc=std::source_location::current());
-        void process_once(bool report_statues=true);
+        void process_once(bool report_status=true);
         // A worker calling wait_all helps execute tasks in this barrier and
         // sleeps when all remaining barrier tasks are already running.
         // Waits for group bookkeeping too, allowing immediate same-group reuse.

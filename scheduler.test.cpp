@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <future>
 #include <latch>
+#include <stdexcept>
 #include <thread>
 #include <turbo/common/test.hpp>
 #include "scheduler.hpp"
@@ -167,6 +168,16 @@ suite turbo_common_scheduler_suite = [] {
             }
             expect_equal(1, r.use_count());
         };
+        "single worker polling advances queued work"_test = [] {
+            scheduler sched{ 1 };
+            size_t finished = 0;
+            for (size_t i = 0; i < 2; ++i)
+                sched.submit("poll", 1, [&] { ++finished; });
+            sched.process_once(false);
+            expect_equal(finished, 1U);
+            sched.process(false);
+            expect_equal(finished, 2U);
+        };
         "empty task list works"_test = [] {
             {
                 scheduler s {};
@@ -220,6 +231,40 @@ suite turbo_common_scheduler_suite = [] {
             s.process(false);
             expect(helped_by_waiter.load(std::memory_order_relaxed) > 0);
         };
+        "wait_all wakes its worker when a higher priority task is removed"_test = [] {
+            for (const bool cancel: { false, true }) {
+                scheduler s { 4 };
+                std::latch busy{ 3 }, release_one{ 1 }, release_rest{ 1 }, submitted{ 1 };
+                for (size_t i = 0; i < 3; ++i)
+                    s.submit("busy", 1, [&, i] {
+                        busy.count_down();
+                        (i ? release_rest : release_one).wait();
+                    });
+                busy.wait();
+                std::promise<bool> helped;
+                auto result = helped.get_future();
+                s.submit("outer", 100, [&] {
+                    const auto id = std::this_thread::get_id();
+                    s.wait_all("wait", [&](const auto &, const auto &submit) {
+                        s.submit("wait", 300, [&] { release_rest.wait(); }, std::any{ true });
+                        submit({ 200, "wait", [&, id] { helped.set_value(id == std::this_thread::get_id()); } });
+                        submitted.count_down();
+                    });
+                });
+                submitted.wait();
+                expect(result.wait_for(50ms) == std::future_status::timeout);
+                if (cancel)
+                    expect_equal(s.cancel([](const auto &, const auto &param) { return param.has_value(); }), 1U);
+                else
+                    release_one.count_down();
+                const auto status = result.wait_for(2s);
+                if (cancel)
+                    release_one.count_down();
+                release_rest.count_down();
+                s.process(false);
+                expect(status == std::future_status::ready && result.get());
+            }
+        };
         "wait_all drains task captures before reusing a group"_test = [] {
             scheduler s { 4 };
             std::promise<void> submitted, destroying, release;
@@ -252,16 +297,66 @@ suite turbo_common_scheduler_suite = [] {
             // bookkeeping are still pending. The barrier must not return yet.
             expect(waiter.wait_for(50ms) == std::future_status::timeout);
             release.set_value();
+            expect(waiter.wait_for(2s) == std::future_status::ready);
             expect(nothrow([&] { waiter.get(); }));
             s.process(false);
             expect_equal(2ULL, completed);
         };
+        "cancelling the last queued wait_all tasks releases the barrier without a worker"_test = [] {
+            scheduler s { 4 };
+            std::latch busy{ 4 }, release{ 1 };
+            for (size_t i = 0; i < 4; ++i)
+                s.submit("busy", 1, [&] { busy.count_down(); release.wait(); });
+            busy.wait();
+            std::promise<void> submitted;
+            auto ready = submitted.get_future();
+            scheduler::todo_count_t remaining;
+            auto waiter = std::async(std::launch::async, [&] {
+                s.wait_all("cancelled", [&](const auto &todo, const auto &submit) {
+                    remaining = todo;
+                    for (size_t i = 0; i < 8; ++i)
+                        submit({ 1, "cancelled", [] {} });
+                    s.submit("cancelled", 1, [] {});
+                    submitted.set_value();
+                });
+            });
+            ready.wait();
+            const auto select = [](const auto &name, const auto &) { return name == "cancelled"; };
+            const auto removed = s.cancel(select);
+            const auto repeated = s.cancel(select);
+            const auto status = waiter.wait_for(2s);
+            release.count_down();
+            expect_equal(removed, 9U);
+            expect_equal(repeated, 0U);
+            expect(status == std::future_status::ready);
+            expect(throws<scheduler_error>([&] { waiter.get(); }));
+            expect_equal(remaining->load(), 0U);
+            s.wait_all("cancelled", [](const auto &, const auto &submit) {
+                submit({ 1, "cancelled", [] {} });
+            });
+            expect(s.process_ok(false));
+        };
+        "wait_all drains accepted tasks before propagating a submission failure"_test = [] {
+            scheduler s { 4 };
+            std::atomic_size_t completed = 0;
+            expect(throws<std::logic_error>([&] {
+                s.wait_all("partial", [&](const auto &, const auto &submit) {
+                    for (size_t i = 0; i < 16; ++i)
+                        submit({ 1, "partial", [&] { ++completed; } });
+                    throw std::logic_error{ "submission failed" };
+                });
+            }));
+            expect_equal(completed.load(), 16U);
+            expect(s.process_ok(false));
+        };
         "wait_all cooperative task error releases barrier"_test = [] {
             scheduler s { 4 };
             std::atomic_bool barrier_error = false;
+            scheduler::todo_count_t remaining;
             s.submit("outer", 100, [&] {
                 try {
-                    s.wait_all("wait", [&](const auto &, const auto &submit_f) {
+                    s.wait_all("wait", [&](const auto &todo, const auto &submit_f) {
+                        remaining = todo;
                         submit_f({ 200, "wait", [] { throw error("expected test error"); }});
                     });
                 } catch (const scheduler_error &) {
@@ -270,18 +365,20 @@ suite turbo_common_scheduler_suite = [] {
             });
             expect(!s.process_ok(false));
             expect(barrier_error.load(std::memory_order_relaxed));
+            expect_equal(remaining->load(), 0U);
         };
-        "wait error observer owns its state"_test = [] {
-            scheduler s {};
+        "wait_all leaves the group error observer intact"_test = [] {
+            scheduler s { 4 };
+            size_t observed = 0;
+            s.on_error("wait", [&](const auto &) { ++observed; });
             s.submit("outer", 100, [&] {
                 s.wait_all("wait", [&](const auto &, const auto &submit_f) {
                     submit_f({ 200, "wait", [] {} });
                 });
-                // wait_all's observer remains registered until process() finishes.
-                // A later same-group error must not access wait_all's former stack.
                 s.submit("wait", 100, [] { throw error("expected test error"); });
             });
             expect(!s.process_ok(false));
+            expect_equal(observed, 1U);
         };
         /*"clear_observers"_test = [] {
             scheduler s {};
